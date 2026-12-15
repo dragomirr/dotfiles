@@ -7,6 +7,10 @@
 #   sudo install -d /etc/wg-route-sync && sudo install -m 0644 wg-route-sync.d/*.env /etc/wg-route-sync/
 #   sudo systemctl daemon-reload
 #
+# Disable route syncing (full tunnel instead: all traffic via the VPN):  sudo touch /etc/wg-route-sync/disabled
+# Re-enable:                                 sudo rm /etc/wg-route-sync/disabled
+# (checked on connect; for an already-up VPN also stop the timer and run the script with --flush)
+#
 # Logs: journalctl -u 'wg-route-sync@*'
 
 WG_INTERFACES=" eucentral1 euwest1 "
@@ -33,9 +37,48 @@ find_user() {
 
 ENV_DIR=/run/wg-route-sync
 ENV_FILE="$ENV_DIR/${IFACE}.env"
+EP_FILE="$ENV_DIR/${IFACE}.endpoint"
+
+# Full tunnel (sync disabled): send everything through $IFACE, like wg-quick does.
+# 0.0.0.0/1 + 128.0.0.0/1 override the default route without removing it; the WireGuard
+# endpoint gets a host route via the original gateway so the tunnel doesn't loop.
+full_tunnel_up() {
+    local ep via dev
+    local host
+    host=$(nmcli -g wireguard.peers connection show "${CONNECTION_UUID:-$IFACE}" 2>/dev/null \
+        | sed -n 's/.*endpoint=\([^:; \\]*\).*/\1/p' | head -1)
+    ep=$(getent ahostsv4 "$host" | awk 'NR==1 { print $1 }')
+    if [ -n "$ep" ]; then
+        read -r via dev < <(ip -4 route get "$ep" | awk '{ for (i=1;i<=NF;i++) { if ($i=="via") v=$(i+1); if ($i=="dev") d=$(i+1) } print (v ? v : "-"), d; exit }')
+        if [ "$via" = "-" ]; then
+            ip -4 route replace "$ep/32" dev "$dev" proto 99
+        else
+            ip -4 route replace "$ep/32" via "$via" dev "$dev" proto 99
+        fi
+        install -d -m 0755 "$ENV_DIR"
+        echo "$ep" > "$EP_FILE"
+    else
+        logger -t 90-wg-sync "no endpoint found for $IFACE, full tunnel may loop"
+    fi
+    ip -4 route replace 0.0.0.0/1 dev "$IFACE" proto 99
+    ip -4 route replace 128.0.0.0/1 dev "$IFACE" proto 99
+}
+
+full_tunnel_down() {
+    if [ -f "$EP_FILE" ]; then
+        ip -4 route del "$(cat "$EP_FILE")/32" proto 99 2>/dev/null
+        rm -f "$EP_FILE"
+    fi
+}
 
 case "$ACTION" in
     up)
+        # Kill switch: `sudo touch /etc/wg-route-sync/disabled` = VPN address only, no route sync.
+        if [ -e /etc/wg-route-sync/disabled ]; then
+            logger -t 90-wg-sync "/etc/wg-route-sync/disabled exists, full tunnel for $IFACE"
+            full_tunnel_up
+            exit 0
+        fi
         user=$(find_user)
         home=$(getent passwd "$user" | cut -d: -f6)
         install -d -m 0755 "$ENV_DIR"
@@ -49,6 +92,7 @@ case "$ACTION" in
         systemctl start --no-block "wg-route-sync@${IFACE}.timer"
         ;;
     down)
+        full_tunnel_down
         systemctl stop --no-block "wg-route-sync@${IFACE}.timer"
         rm -f "$ENV_FILE"
         ;;
