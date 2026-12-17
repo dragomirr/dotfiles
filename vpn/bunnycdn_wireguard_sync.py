@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-BunnyCDN + AWS EC2/ALB → local WireGuard Route Sync
-====================================================
-Fetches BunnyCDN edge server IPs, AWS EC2 public IPs and office-use ALB IPs,
-aggregates them into CIDR ranges and syncs them as local routes via the
-WireGuard interface (split tunnel). All other traffic bypasses the VPN.
+BunnyCDN + AWS EC2/ALB/CloudFront → local WireGuard Route Sync
+===============================================================
+Fetches BunnyCDN edge server IPs, AWS EC2 public IPs, office-use ALB IPs and the
+edge IPs of non-production CloudFront distributions (the ones behind the
+IP-allowlist WAF), aggregates them into CIDR ranges and syncs them as local routes
+via the WireGuard interface (split tunnel). All other traffic bypasses the VPN.
 
 Requirements:
   - Linux with iproute2, Python 3.6+, boto3 (pip install boto3)
@@ -70,6 +71,15 @@ AWS_REGIONS = [r.strip() for r in os.getenv("AWS_REGIONS", "eu-west-1").split(",
 # via two interfaces, the syncs would keep overwriting each other.
 INCLUDE_BUNNYCDN = os.getenv("INCLUDE_BUNNYCDN", "true").lower() == "true"
 
+# Same constraint as BunnyCDN: CloudFront edges are global, not per region, so enable
+# this on one VPN only. Non-production distributions are behind an AWS WAF web ACL that
+# only allows the VPN egress IPs.
+INCLUDE_CLOUDFRONT = os.getenv("INCLUDE_CLOUDFRONT", "true").lower() == "true"
+
+# CloudFront has no fixed IPs: a distribution resolves to a few edge IPs from one block
+# and they can rotate between syncs, so the whole /24 around each resolved IP is routed.
+CLOUDFRONT_PREFIX_LEN = 24
+
 SYNC_INTERVAL_SECONDS = int(os.getenv("SYNC_INTERVAL_SECONDS", "3600"))
 
 _EMR_TAG_KEYS = {
@@ -119,6 +129,15 @@ def apply_routes(add: Set[str], remove: Set[str]) -> None:
         print(f"  ✗ ip batch reported errors:\n{res.stderr.strip()}")
     else:
         print(f"  ✓ Added {len(add)}, removed {len(remove)}")
+
+
+def resolve_ipv4(host: str) -> Set[str]:
+    """IPv4 addresses of a hostname; empty set (with a warning) if it doesn't resolve"""
+    try:
+        return {addr[4][0] for addr in socket.getaddrinfo(host, None, socket.AF_INET)}
+    except socket.gaierror as e:
+        print(f"  ✗ DNS resolution failed for {host}: {e}")
+        return set()
 
 
 def fetch_bunnycdn_ips() -> List[str]:
@@ -206,15 +225,10 @@ def fetch_alb_ips() -> List[str]:
                         matched_dns.append(lbs[td["ResourceArn"]])
 
             for dns in matched_dns:
-                try:
-                    resolved = {
-                        addr[4][0]
-                        for addr in socket.getaddrinfo(dns, None, socket.AF_INET)
-                    }
+                resolved = resolve_ipv4(dns)
+                if resolved:
                     ips.extend(resolved)
                     print(f"  ✓ {dns} → {', '.join(sorted(resolved))}")
-                except socket.gaierror as e:
-                    print(f"  ✗ DNS resolution failed for {dns}: {e}")
         except botocore.exceptions.NoCredentialsError:
             print(f"  ✗ AWS credentials not configured (region: {region})")
             sys.exit(1)
@@ -223,6 +237,43 @@ def fetch_alb_ips() -> List[str]:
             sys.exit(1)
     print(f"  ✓ Fetched {len(ips)} ALB IP addresses")
     return ips
+
+
+def fetch_cloudfront_ips() -> List[str]:
+    """Edge IPs of enabled, non-production CloudFront distributions, as /24 CIDRs.
+
+    Non-production distributions (tag Environment != production) sit behind a WAF web ACL
+    that only allows the VPN egress IPs. Distributions without an Environment tag count
+    as non-production. CloudFront is a global service, so the API lives in us-east-1.
+    """
+    print("▶ Fetching CloudFront edge IP addresses (non-production)...")
+    cidrs = []
+    matched = 0
+    try:
+        cf = boto3.client("cloudfront", region_name="us-east-1")
+        for page in cf.get_paginator("list_distributions").paginate():
+            for dist in page["DistributionList"].get("Items", []):
+                if not dist.get("Enabled"):
+                    continue
+                tags = cf.list_tags_for_resource(Resource=dist["ARN"])["Tags"].get("Items", [])
+                env = next((t["Value"] for t in tags if t["Key"] == "Environment"), "")
+                if env.lower() == "production":
+                    continue
+                # Only the DomainName: aliases (up to ~400 per distribution) resolve to the same edges
+                resolved = resolve_ipv4(dist["DomainName"])
+                if not resolved:
+                    continue
+                matched += 1
+                cidrs.extend(f"{ip}/{CLOUDFRONT_PREFIX_LEN}" for ip in resolved)
+                print(f"  ✓ {dist['Id']} ({env or 'no tag'}) {dist['DomainName']} → {', '.join(sorted(resolved))}")
+    except botocore.exceptions.NoCredentialsError:
+        print("  ✗ AWS credentials not configured")
+        sys.exit(1)
+    except botocore.exceptions.ClientError as e:
+        print(f"  ✗ AWS error (cloudfront): {e}")
+        sys.exit(1)
+    print(f"  ✓ Resolved {matched} distributions")
+    return cidrs
 
 
 def aggregate_to_cidr(ips: List[str]) -> Set[str]:
@@ -247,7 +298,7 @@ def aggregate_to_cidr(ips: List[str]) -> Set[str]:
 
 def sync(dry_run: bool = False, flush: bool = False):
     print("=" * 55)
-    print("  BunnyCDN + EC2 → WireGuard Route Sync")
+    print("  BunnyCDN + EC2/ALB/CloudFront → WireGuard Route Sync")
     print("=" * 55)
 
     if not interface_exists(WG_INTERFACE):
@@ -260,7 +311,13 @@ def sync(dry_run: bool = False, flush: bool = False):
     if flush:
         desired: Set[str] = set()
     else:
-        raw_ips = (fetch_bunnycdn_ips() if INCLUDE_BUNNYCDN else []) + fetch_ec2_ips() + fetch_alb_ips() + EXTRA_ROUTES
+        raw_ips = (
+            (fetch_bunnycdn_ips() if INCLUDE_BUNNYCDN else [])
+            + fetch_ec2_ips()
+            + fetch_alb_ips()
+            + (fetch_cloudfront_ips() if INCLUDE_CLOUDFRONT else [])
+            + EXTRA_ROUTES
+        )
         desired = aggregate_to_cidr(raw_ips)
 
     to_add = desired - existing

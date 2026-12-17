@@ -1,12 +1,12 @@
 [Unit]
-Description=Sync split-tunnel routes for WireGuard interface %i (BunnyCDN + AWS)
+Description=Sync split-tunnel routes for WireGuard interface %i (BunnyCDN + AWS + CloudFront)
 ConditionPathExists=/sys/class/net/%i
 
 [Service]
 Type=oneshot
 Environment=WG_INTERFACE=%i
 #Environment=AWS_PROFILE=default
-# Per-interface settings: AWS_REGIONS, INCLUDE_BUNNYCDN
+# Per-interface settings: AWS_REGIONS, INCLUDE_BUNNYCDN, INCLUDE_CLOUDFRONT
 # Written by the dispatcher on connect: AWS_SHARED_CREDENTIALS_FILE / AWS_CONFIG_FILE of the user
 EnvironmentFile=-/run/wg-route-sync/%i.env
 EnvironmentFile=-/etc/wg-route-sync/%i.env
